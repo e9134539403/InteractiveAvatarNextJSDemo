@@ -176,7 +176,7 @@ function InteractiveAvatar() {
 
         const cfg: StartAvatarRequest = {
           ...configRef.current,
-          activityIdleTimeout: 60, // максимум 1 час
+          activityIdleTimeout: 120, // максимум 1 час
         };
         await safeStart(cfg);
 

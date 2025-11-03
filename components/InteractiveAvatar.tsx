@@ -38,21 +38,62 @@ const DEFAULT_CONFIG: StartAvatarRequest = {
   },
 };
 
+type ReconnectPhase = "idle" | "grace" | "hard-reset" | "watchdog";
+
+type ReconnectStatus = {
+  phase: ReconnectPhase;
+  attempt: number;
+  nextRetryAt: number | null;
+  reason?: string;
+};
+
+type WatchdogStats = {
+  lastStreamReadyAt: number;
+  lastVideoFrameAt: number;
+  lastTriggerAt: number;
+  lastReason?: string;
+};
+
+const WATCHDOG_THRESHOLD_MS = 15000;
+const WATCHDOG_POLL_MS = 3000;
+
 function InteractiveAvatar() {
-  const { initAvatar, startAvatar, stopAvatar, sessionState, stream } =
-    useStreamingAvatarSession();
-  const { startVoiceChat } = useVoiceChat();
+  const {
+    initAvatar,
+    startAvatar,
+    stopAvatar,
+    sessionState,
+    stream,
+    connectionQuality,
+  } = useStreamingAvatarSession();
+  const { startVoiceChat, stopVoiceChat, isVoiceChannelOpen } = useVoiceChat();
 
   const [config, setConfig] = useState<StartAvatarRequest>(DEFAULT_CONFIG);
+  const [reconnectStatus, setReconnectStatus] = useState<ReconnectStatus>({
+    phase: "idle",
+    attempt: 0,
+    nextRetryAt: null,
+  });
+  const [watchdogStats, setWatchdogStats] = useState<WatchdogStats>({
+    lastStreamReadyAt: 0,
+    lastVideoFrameAt: 0,
+    lastTriggerAt: 0,
+  });
 
   // ---- refs / state for robust reconnects ----
   const mediaStream = useRef<HTMLVideoElement>(null);
   const avatarRef = useRef<any>(null);
   const keepAliveIntervalRef = useRef<number | null>(null);
   const isVoiceChatRef = useRef<boolean>(false);
+  const watchdogRef = useRef<{
+    lastStreamReadyAt: number;
+    lastVideoFrameAt: number;
+    intervalId: number | null;
+  }>({ lastStreamReadyAt: 0, lastVideoFrameAt: 0, intervalId: null });
 
   // актуальный config вне замыканий
   const configRef = useRef<StartAvatarRequest>(DEFAULT_CONFIG);
+
   useEffect(() => {
     configRef.current = config;
   }, [config]);
@@ -75,14 +116,16 @@ function InteractiveAvatar() {
 
   // «здоровая» сессия
   const isHealthy = useMemoizedFn(
-    () => sessionState === StreamingAvatarSessionState.CONNECTED
+    () => sessionState === StreamingAvatarSessionState.CONNECTED,
   );
 
   async function fetchAccessToken() {
     try {
       const response = await fetch("/api/get-access-token", { method: "POST" });
       const token = await response.text();
+
       console.log("Access Token:", token);
+
       return token;
     } catch (error) {
       console.error("Error fetching access token:", error);
@@ -91,20 +134,36 @@ function InteractiveAvatar() {
   }
 
   // Пауза голоса на время разрыва (чтобы не слать в закрытый сокет)
-  const pauseVoicePump = useMemoizedFn(() => {
+  const pauseVoicePump = useMemoizedFn(async () => {
+    if (voicePausedRef.current) return;
     voicePausedRef.current = true;
-    // при необходимости можно вызывать stop в useVoiceChat, если реализован
+    if (!isVoiceChatRef.current) return;
+    try {
+      const stopped = await stopVoiceChat();
+
+      if (!stopped) {
+        console.warn("Voice chat pause requested but channel still open");
+      }
+    } catch (error) {
+      console.error("Failed to pause voice chat pipeline", error);
+    }
   });
 
   // Возобновить голос после восстановления
   const maybeResumeVoice = useMemoizedFn(async () => {
     if (!isHealthy() || !isVoiceChatRef.current) return;
     if (voiceStartInFlight.current) return;
+    if (!voicePausedRef.current && isVoiceChannelOpen()) return;
     voiceStartInFlight.current = true;
     try {
-      await startVoiceChat();
-      voicePausedRef.current = false;
-      console.info("🟢 voice resumed");
+      const resumed = await startVoiceChat();
+
+      if (resumed) {
+        voicePausedRef.current = false;
+        console.info("🟢 voice resumed");
+      } else {
+        console.warn("Voice resume attempt failed: transport closed");
+      }
     } catch (e) {
       console.warn("resume voice failed", e);
     } finally {
@@ -123,6 +182,7 @@ function InteractiveAvatar() {
       reconnectRef.current.graceTimer = undefined;
     }
     reconnectRef.current.attempts = 0;
+    setReconnectStatus({ phase: "idle", attempt: 0, nextRetryAt: null });
     console.info("🟦 Reconnect succeeded → cancel pending hard reset");
   });
 
@@ -159,17 +219,38 @@ function InteractiveAvatar() {
       Math.min(20000, 1000 * Math.pow(2, attempt)) +
       Math.floor(Math.random() * 500);
 
+    const phase: ReconnectPhase = reason.toLowerCase().includes("watchdog")
+      ? "watchdog"
+      : "hard-reset";
+    const nextRetryAt = Date.now() + delay;
+
+    setReconnectStatus({
+      phase,
+      attempt: attempt + 1,
+      nextRetryAt,
+      reason,
+    });
+
     reconnectRef.current.attempts = attempt + 1;
 
     reconnectRef.current.timer = window.setTimeout(async () => {
       reconnectRef.current.timer = undefined;
+      let shouldRetry = false;
+
       try {
+        setReconnectStatus({
+          phase,
+          attempt: attempt + 1,
+          nextRetryAt: null,
+          reason,
+        });
         console.warn(`🔁 HARD reset: ${reason}, attempt=${attempt}`);
         await safeStop();
         await new Promise((r) => setTimeout(r, 1200)); // закрыться серверу
 
         const token = await fetchAccessToken();
         const newAvatar = initAvatar(token);
+
         avatarRef.current = newAvatar;
 
         setupAvatarEventHandlers(newAvatar);
@@ -178,16 +259,31 @@ function InteractiveAvatar() {
           ...configRef.current,
           activityIdleTimeout: 120, // максимум 1 час
         };
+
         await safeStart(cfg);
 
         await maybeResumeVoice();
         reconnectRef.current.attempts = 0;
         console.info("✅ HARD reset done");
+        setReconnectStatus({
+          phase: "idle",
+          attempt: 0,
+          nextRetryAt: null,
+        });
       } catch (e) {
         console.error("hard reset failed, will retry", e);
-        hardResetWithBackoff("retry after fail");
+        setReconnectStatus({
+          phase: "hard-reset",
+          attempt: reconnectRef.current.attempts,
+          nextRetryAt: null,
+          reason: "retry after fail",
+        });
+        shouldRetry = true;
       } finally {
         resetInFlight.current = false;
+        if (shouldRetry) {
+          hardResetWithBackoff("retry after fail");
+        }
       }
     }, delay);
   });
@@ -205,6 +301,13 @@ function InteractiveAvatar() {
 
     avatar.on(StreamingEvents.STREAM_READY, (event: any) => {
       console.log(">>>>> Stream ready:", event.detail);
+      const now = Date.now();
+
+      watchdogRef.current.lastStreamReadyAt = now;
+      setWatchdogStats((prev) => ({
+        ...prev,
+        lastStreamReadyAt: now,
+      }));
       cancelPendingHardReset();
       maybeResumeVoice();
     });
@@ -231,11 +334,19 @@ function InteractiveAvatar() {
     // Короткое «грейс-окно»: даём LiveKit шанс авто-восстановиться
     avatar.on(StreamingEvents.STREAM_DISCONNECTED, async () => {
       console.warn(
-        "⚠️ STREAM_DISCONNECTED → pause voice & grace window for auto-reconnect"
+        "⚠️ STREAM_DISCONNECTED → pause voice & grace window for auto-reconnect",
       );
-      pauseVoicePump();
+      void pauseVoicePump();
 
       if (!reconnectRef.current.graceTimer) {
+        const eta = Date.now() + 4000;
+
+        setReconnectStatus({
+          phase: "grace",
+          attempt: reconnectRef.current.attempts,
+          nextRetryAt: eta,
+          reason: "waiting for auto-reconnect",
+        });
         reconnectRef.current.graceTimer = window.setTimeout(() => {
           reconnectRef.current.graceTimer = undefined;
           hardResetWithBackoff("grace window elapsed");
@@ -250,7 +361,23 @@ function InteractiveAvatar() {
 
       const newToken = await fetchAccessToken();
       const avatar = initAvatar(newToken);
+
       avatarRef.current = avatar;
+
+      const now = Date.now();
+
+      watchdogRef.current.lastStreamReadyAt = now;
+      watchdogRef.current.lastVideoFrameAt = now;
+      setWatchdogStats((prev) => ({
+        ...prev,
+        lastStreamReadyAt: now,
+        lastVideoFrameAt: now,
+      }));
+      setReconnectStatus({
+        phase: "idle",
+        attempt: reconnectRef.current.attempts,
+        nextRetryAt: null,
+      });
 
       setupAvatarEventHandlers(avatar);
 
@@ -271,8 +398,12 @@ function InteractiveAvatar() {
       }
 
       if (isVoiceChat && isHealthy()) {
-        await startVoiceChat();
-        voicePausedRef.current = false;
+        const started = await startVoiceChat();
+
+        voicePausedRef.current = !started;
+        if (!started) {
+          console.warn("Voice chat channel did not open after session start");
+        }
       }
     } catch (error) {
       console.error("Error starting avatar session:", error);
@@ -293,6 +424,10 @@ function InteractiveAvatar() {
       clearTimeout(reconnectRef.current.graceTimer);
       reconnectRef.current.graceTimer = undefined;
     }
+    if (watchdogRef.current.intervalId != null) {
+      clearInterval(watchdogRef.current.intervalId);
+      watchdogRef.current.intervalId = null;
+    }
     reconnectRef.current.attempts = 0;
     avatarRef.current = null;
     stopAvatar();
@@ -307,14 +442,63 @@ function InteractiveAvatar() {
       };
       // если видео реально заиграло — отменяем запланированный рестарт
       mediaStream.current.onplaying = () => {
+        const now = Date.now();
+
+        watchdogRef.current.lastVideoFrameAt = now;
+        setWatchdogStats((prev) => ({
+          ...prev,
+          lastVideoFrameAt: now,
+        }));
         cancelPendingHardReset();
       };
     }
   }, [stream, cancelPendingHardReset]);
 
+  useEffect(() => {
+    const videoEl = mediaStream.current;
+
+    if (!videoEl) return;
+
+    const watchdogState = watchdogRef.current;
+    const updateFrame = () => {
+      const now = Date.now();
+
+      watchdogState.lastVideoFrameAt = now;
+      setWatchdogStats((prev) => ({
+        ...prev,
+        lastVideoFrameAt: now,
+      }));
+    };
+
+    const onTimeUpdate = () => updateFrame();
+    const onPlaying = () => updateFrame();
+
+    videoEl.addEventListener("timeupdate", onTimeUpdate);
+    videoEl.addEventListener("playing", onPlaying);
+
+    if (watchdogState.intervalId != null) {
+      clearInterval(watchdogState.intervalId);
+    }
+    watchdogState.intervalId = window.setInterval(() => {
+      if (!videoEl.paused && !videoEl.ended) {
+        updateFrame();
+      }
+    }, 1000);
+
+    return () => {
+      videoEl.removeEventListener("timeupdate", onTimeUpdate);
+      videoEl.removeEventListener("playing", onPlaying);
+      if (watchdogState.intervalId != null) {
+        clearInterval(watchdogState.intervalId);
+        watchdogState.intervalId = null;
+      }
+    };
+  }, [stream]);
+
   // Следим за удалённым видеотреком: «залип» → грейс и, если не ожил, hard-reset
   useEffect(() => {
     const videoEl = mediaStream.current;
+
     if (!videoEl || !stream) return;
 
     const tracks = (stream as MediaStream).getVideoTracks?.() || [];
@@ -322,9 +506,17 @@ function InteractiveAvatar() {
 
     const onTrackProblem = () => {
       console.warn(
-        "🎞️ remote video track problem (mute/ended) → grace & maybe hard reset"
+        "🎞️ remote video track problem (mute/ended) → grace & maybe hard reset",
       );
-      pauseVoicePump();
+      void pauseVoicePump();
+      const eta = Date.now() + 3000;
+
+      setReconnectStatus({
+        phase: "grace",
+        attempt: reconnectRef.current.attempts,
+        nextRetryAt: eta,
+        reason: "video track muted",
+      });
       if (!reconnectRef.current.graceTimer) {
         reconnectRef.current.graceTimer = window.setTimeout(() => {
           reconnectRef.current.graceTimer = undefined;
@@ -337,6 +529,7 @@ function InteractiveAvatar() {
     track?.addEventListener?.("mute", onTrackProblem);
 
     const onPlaying = () => cancelPendingHardReset();
+
     videoEl.addEventListener("playing", onPlaying);
 
     return () => {
@@ -345,6 +538,61 @@ function InteractiveAvatar() {
       videoEl.removeEventListener("playing", onPlaying);
     };
   }, [stream, cancelPendingHardReset, hardResetWithBackoff, pauseVoicePump]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (sessionState !== StreamingAvatarSessionState.CONNECTED) {
+        return;
+      }
+      const lastEvent = Math.max(
+        watchdogRef.current.lastStreamReadyAt,
+        watchdogRef.current.lastVideoFrameAt,
+      );
+
+      if (!lastEvent) return;
+      const delta = Date.now() - lastEvent;
+
+      if (delta > WATCHDOG_THRESHOLD_MS) {
+        console.error(
+          `⏱️ Watchdog triggered after ${delta}ms without frames/ready`,
+        );
+        setWatchdogStats((prev) => ({
+          ...prev,
+          lastTriggerAt: Date.now(),
+          lastReason: `stalled ${delta}ms`,
+        }));
+        hardResetWithBackoff("watchdog stalled stream");
+      }
+    }, WATCHDOG_POLL_MS);
+
+    return () => {
+      clearInterval(timer);
+    };
+  }, [sessionState, hardResetWithBackoff]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (!(window as any).__avatarDiagnostics) {
+      (window as any).__avatarDiagnostics = {};
+    }
+
+    return () => {
+      if (typeof window !== "undefined") {
+        delete (window as any).__avatarDiagnostics;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const diagnostics = (window as any).__avatarDiagnostics || {};
+
+    diagnostics.reconnectStatus = reconnectStatus;
+    diagnostics.watchdog = watchdogStats;
+    diagnostics.connectionQuality = connectionQuality;
+    diagnostics.sessionState = sessionState;
+    (window as any).__avatarDiagnostics = diagnostics;
+  }, [reconnectStatus, watchdogStats, connectionQuality, sessionState]);
 
   return (
     <div className="w-full flex flex-col gap-4">
@@ -358,18 +606,27 @@ function InteractiveAvatar() {
         </div>
         <div className="flex flex-col gap-3 items-center justify-center p-4 border-t border-zinc-700 w-full">
           {sessionState === StreamingAvatarSessionState.CONNECTED ? (
-            <AvatarControls />
+            <AvatarControls
+              reconnectStatus={reconnectStatus}
+              watchdogStats={watchdogStats}
+            />
           ) : sessionState === StreamingAvatarSessionState.INACTIVE ? (
             <div className="flex flex-row gap-4">
-              <Button onClick={() => startSessionV2(true)}>Start Voice Chat</Button>
-              <Button onClick={() => startSessionV2(false)}>Start Text Chat</Button>
+              <Button onClick={() => startSessionV2(true)}>
+                Start Voice Chat
+              </Button>
+              <Button onClick={() => startSessionV2(false)}>
+                Start Text Chat
+              </Button>
             </div>
           ) : (
             <LoadingIcon />
           )}
         </div>
       </div>
-      {sessionState === StreamingAvatarSessionState.CONNECTED && <MessageHistory />}
+      {sessionState === StreamingAvatarSessionState.CONNECTED && (
+        <MessageHistory />
+      )}
     </div>
   );
 }

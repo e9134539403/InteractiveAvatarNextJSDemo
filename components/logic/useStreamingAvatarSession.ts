@@ -4,6 +4,7 @@ import StreamingAvatar, {
   StreamingEvents,
 } from "@heygen/streaming-avatar";
 import { useCallback } from "react";
+import { useMemoizedFn } from "ahooks";
 
 import {
   StreamingAvatarSessionState,
@@ -23,6 +24,7 @@ export const useStreamingAvatarSession = () => {
     setIsListening,
     setIsUserTalking,
     setIsAvatarTalking,
+    connectionQuality,
     setConnectionQuality,
     handleUserTalkingMessage,
     handleStreamingTalkingMessage,
@@ -53,28 +55,55 @@ export const useStreamingAvatarSession = () => {
     [setSessionState, setStream],
   );
 
-  const stop = useCallback(async () => {
+  const handleConnectionQuality = useMemoizedFn(
+    ({ detail }: { detail: ConnectionQuality }) => {
+      setConnectionQuality(detail);
+      const payload = { detail, timestamp: Date.now() };
+
+      console.info("🔌 connection quality:", detail);
+      const normalized = String(detail ?? ConnectionQuality.UNKNOWN);
+      const severe =
+        detail === ConnectionQuality.BAD ||
+        normalized === "POOR" ||
+        normalized === "LOST";
+
+      if (severe) {
+        try {
+          window.dispatchEvent(
+            new CustomEvent("avatar-connection-alert", { detail: payload }),
+          );
+        } catch (error) {
+          console.error("Failed to dispatch connection alert", error);
+        }
+        try {
+          (window as any).__avatarMetrics?.emit?.(
+            "connection-quality",
+            payload,
+          );
+        } catch (error) {
+          console.debug("Metrics emitter not available", error);
+        }
+      }
+    },
+  );
+
+  const stop = useMemoizedFn(async () => {
     avatarRef.current?.off(StreamingEvents.STREAM_READY, handleStream);
     avatarRef.current?.off(StreamingEvents.STREAM_DISCONNECTED, stop);
+    avatarRef.current?.off(
+      StreamingEvents.CONNECTION_QUALITY_CHANGED,
+      handleConnectionQuality,
+    );
     clearMessages();
-    stopVoiceChat();
+    await stopVoiceChat();
     setIsListening(false);
     setIsUserTalking(false);
     setIsAvatarTalking(false);
     setStream(null);
     await avatarRef.current?.stopAvatar();
     setSessionState(StreamingAvatarSessionState.INACTIVE);
-  }, [
-    handleStream,
-    setSessionState,
-    setStream,
-    avatarRef,
-    setIsListening,
-    stopVoiceChat,
-    clearMessages,
-    setIsUserTalking,
-    setIsAvatarTalking,
-  ]);
+    setConnectionQuality(ConnectionQuality.UNKNOWN);
+  });
 
   const start = useCallback(
     async (config: StartAvatarRequest, token?: string) => {
@@ -98,8 +127,7 @@ export const useStreamingAvatarSession = () => {
       avatarRef.current.on(StreamingEvents.STREAM_DISCONNECTED, stop);
       avatarRef.current.on(
         StreamingEvents.CONNECTION_QUALITY_CHANGED,
-        ({ detail }: { detail: ConnectionQuality }) =>
-          setConnectionQuality(detail),
+        handleConnectionQuality,
       );
       avatarRef.current.on(StreamingEvents.USER_START, () => {
         setIsUserTalking(true);
@@ -138,7 +166,7 @@ export const useStreamingAvatarSession = () => {
       setSessionState,
       avatarRef,
       sessionState,
-      setConnectionQuality,
+      handleConnectionQuality,
       setIsUserTalking,
       handleUserTalkingMessage,
       handleStreamingTalkingMessage,
@@ -151,6 +179,7 @@ export const useStreamingAvatarSession = () => {
     avatarRef,
     sessionState,
     stream,
+    connectionQuality,
     initAvatar: init,
     startAvatar: start,
     stopAvatar: stop,
